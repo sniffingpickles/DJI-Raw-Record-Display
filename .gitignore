@@ -1,0 +1,26 @@
+# Local binaries, signing material and device test data
+/build/
+*.apk
+*.apk.idsig
+*.jks
+*.keystore
+*.key
+*.p12
+*.pem
+*.dex
+*.aab
+*.zip
+*.class
+*.log
+*.mp4
+*.MP4
+run-*.json
+local.properties
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

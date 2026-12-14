@@ -1,0 +1,35 @@
+name: Action 4 test report
+description: Report a working phone, a connection issue or a playback problem.
+title: "[Test] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is a public issue. Please omit Wi-Fi details, serial numbers,
+        addresses, raw logs and personal footage. Review the report before pasting.
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: How far did you get?
+      options:
+        - Display ran through multiple clips
+        - Could not pair or join Wi-Fi
+        - No picture after Start display
+        - Video paused, skipped or stopped
+        - Camera did not stop
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: What happened?
+      description: Include time to first picture, how long you tested, and any visible pauses around one-minute clip changes. Mention any recovery steps.
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Last test (optional)
+      description: In Loop Live, open Settings → Last test → Copy report. Review the model and software versions before posting, or enter them manually.
+      render: text

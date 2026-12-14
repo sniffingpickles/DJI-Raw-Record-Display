@@ -3,6 +3,7 @@ package dev.oa4.loop;
 import static dev.oa4.loop.Wire.*;
 
 import java.io.*;
+import java.time.*;
 import java.util.*;
 
 /** Host-only regression checks. These never access a radio or a camera. */
@@ -97,6 +98,75 @@ public class Checks {
     }
   }
 
+  static void testLoopFiles() throws Exception {
+    ZoneId zone = ZoneId.of("Asia/Tokyo");
+    LocalDateTime start = LocalDateTime.of(2031, 6, 30, 23, 59, 45);
+    long shutter = start.atZone(zone).toInstant().toEpochMilli();
+    String previous = "DCIM/DJI_002/DJI_20310630120000_0041_D";
+    String clip = "DCIM/DJI_002/DJI_20310701000100_0042_D_001";
+    Set<String> before = LoopFiles.paths(previous + ".MP4\0" + previous + ".LRF\0");
+    test(before.equals(Set.of(previous)));
+    LoopFiles files = new LoopFiles(before, zone);
+    Set<String> after = LoopFiles.paths(previous + "\0" + clip + ".MP4\0" + clip + ".LRF");
+    test(after.equals(Set.of(previous, clip)));
+    test(!files.candidates(shutter, 0).contains(clip));
+    long sent = shutter + 1330, received = shutter + 1390;
+    Integer hint = LoopFiles.httpOffset(shutter + 76000, sent, received);
+    test(hint == 75);
+    test(LoopFiles.httpOffset(shutter - 29000, sent, received) == -30);
+    test(LoopFiles.httpOffset(0, sent, received) == null);
+    test(LoopFiles.httpOffset(shutter + 172800000L, sent, received) == null);
+    test(LoopFiles.httpOffset(shutter, received, sent) == null);
+    test(LoopFiles.httpOffset(shutter, sent, received + 2400) == null);
+    test(files.liveCandidates(shutter, 300, true, null).get(0).equals(files.first(start)));
+    test(files.liveCandidates(shutter, 300, true, hint).get(0).equals(clip));
+    test(files.liveCandidates(shutter, 0, true, hint).get(0).equals(clip));
+    test(files.liveCandidates(shutter, 0, true, hint - 2).contains(clip));
+    test(!files.liveCandidates(shutter, 0, false, hint).contains(clip));
+    test(files.liveCandidates(shutter, 75, false, hint - 30).get(0).equals(clip));
+    test(files.liveCandidates(shutter, 75, true, 3600).containsAll(files.candidates(shutter, 75)));
+    LoopFiles.Result result = files.recover(after, shutter, 0);
+    test(result.finding == LoopFiles.Finding.OUT_OF_RANGE && result.seconds == 75);
+    test(files.candidates(shutter, result.seconds).get(0).equals(clip));
+    test(files.recover(after, shutter, 75).finding == LoopFiles.Finding.IN_RANGE);
+    test(LoopFiles.segment(clip, 2).equals("DCIM/DJI_002/DJI_20310701000100_0042_D_002"));
+    LoopFiles retry = new LoopFiles(after, zone);
+    test(
+        retry
+            .candidates(shutter + 60000, result.seconds)
+            .get(0)
+            .equals("DCIM/DJI_002/DJI_20310701000200_0043_D_001"));
+    for (int skew : new int[] {-86400, -300, -14, -13, -3, 0, 3, 13, 14, 300, 86400}) {
+      String key = files.first(start.plusSeconds(skew));
+      test(files.offset(key, shutter) == skew);
+      test(files.candidates(shutter, 0).contains(key) == (Math.abs(skew) <= 13));
+      test(files.candidates(shutter, 500).contains(key) == (Math.abs(skew) <= 3));
+    }
+    test(files.recover(before, shutter, 0).finding == LoopFiles.Finding.MISSING);
+    test(
+        files.recover(Set.of(LoopFiles.segment(clip, 2)), shutter, 0).finding
+            == LoopFiles.Finding.MISSING);
+    test(
+        files.recover(Set.of(clip, LoopFiles.segment(clip, 2)), shutter, 0).finding
+            == LoopFiles.Finding.AMBIGUOUS);
+    for (String mismatch :
+        new String[] {
+          clip.replace("_0042_", "_0046_"),
+          clip.replace("_0042_", "_00042_"),
+          clip.replace("DJI_002/", "DJI_003/")
+        })
+      test(files.recover(Set.of(mismatch), shutter, 0).finding == LoopFiles.Finding.NUMBER_CHANGED);
+    for (String bad :
+        new String[] {
+          clip.replace("20310701", "20310631"),
+          files.first(start.plusSeconds(86401)),
+          files.first(start.minusSeconds(86401))
+        }) test(files.recover(Set.of(bad), shutter, 0).finding == LoopFiles.Finding.BAD_TIME);
+    LoopFiles wide = new LoopFiles(Set.of(previous.replace("_0041_", "_10001_")), zone);
+    test(wide.first(start).endsWith("_10002_D_001"));
+    test(files.offset(files.first(start.minusSeconds(31)), shutter + 650) == -32);
+  }
+
   static void testPreferences() {
     Options o = new Options(0, Integer.MAX_VALUE, Integer.MIN_VALUE, true, false, true);
     test(o.offset == 0 && o.bufferMs == 4300 && o.mbps == 8 && o.stats && !o.usb && o.learn);
@@ -131,12 +201,13 @@ public class Checks {
   }
 
   public static void main(String[] args) throws Exception {
+    testLoopFiles();
     testPreferences();
     testWire();
     testCuts();
     testIndex();
     System.out.println(
-        "OK: settings, timers, measured fps, packet bytes, CRC, split input, status, 28,800"
-            + " synthetic slices across eight files.");
+        "OK: loop lookup and clock recovery, settings, timers, measured fps, packet bytes, CRC,"
+            + " split input, status, 28,800 synthetic slices across eight files.");
   }
 }

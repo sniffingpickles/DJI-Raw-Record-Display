@@ -9,7 +9,7 @@ The build script targets Windows with PowerShell, JDK 17, Android SDK Platform 3
 .\build.ps1
 ```
 
-The first command uses only the JDK. It checks packet parsing and CRCs, buffer and clock options, elapsed timing, frame-rate calculations, split MP4 indexes and 28,800 synthetic HEVC slices across eight files. It does not communicate with a phone or camera.
+The first command uses only the JDK. It checks packet parsing and CRCs, buffer and clock options, first-clip discovery across midnight, clock recovery, ambiguous or mismatched files, elapsed timing, frame-rate calculations, split MP4 indexes and 28,800 synthetic HEVC slices across eight files. It does not communicate with a phone or camera.
 
 The second command compiles the Java sources, packages Android resources, converts the classes to DEX, aligns and signs `LoopLive.apk`, and verifies the signature. It uses the installed SDK directly and needs no Gradle download.
 
@@ -45,6 +45,7 @@ The receiver forwards a temporary ADB port to an Android local socket restricted
 - [Radio](src/Radio.java) discovers a nearby Action 4 over Bluetooth LE. It pairs using a per-install identifier, checks camera status, and wakes the camera’s Wi-Fi. The optional five-minute loop change requires confirmation.
 - [Session](src/Session.java) requests the camera’s local Wi-Fi network. [Link](src/Link.java) binds control traffic to that network, verifies idle Video mode, resolution, frame rate and loop length, and reads recent file entries.
 - After **Start display**, [Movie](src/Movie.java) follows the new file over HTTP ranges. The observed loop keeps one timestamp and file number while suffixes advance from `_D_001.MP4` to `_D_002.MP4` and onward. File discovery assumes the default directory structure and numbering.
+- [LoopFiles](src/LoopFiles.java) builds candidates around the saved clock difference and the phone’s local time. With clock learning on, it tries phone time first to handle recently synced cameras. When a miss returns a plausible HTTP `Date`, it also tries names near that time. The original search remains available. The app excludes names from the initial listing and checks the HTTP byte range and MP4 header before accepting a file. On a first-file timeout, the app requests a stop. Only a confirmed stop and a single new first segment with the expected folder, number and width can supply a correction. It compares local wall times and accepts differences up to one day. A recording handle can identify the active media, but it carries no filename.
 - [Slices](src/Slices.java) looks for a specific HEVC single-slice layout. Its initialization data comes from a completed Action 4 clip. [ClipIndex](src/ClipIndex.java) checks the sample count once a final MP4 index becomes readable. Other encoder layouts may fail.
 - [Pipeline](src/Pipeline.java) paces frames at 60000/1001 fps. [Renderer](src/Renderer.java) draws the same decoded texture to the display and the AVC encoder. [Monitor](src/Monitor.java) handles the optional USB output. The configured startup time is a minimum and the pipeline also waits for frames.
 - [TestReport](src/TestReport.java) builds the on-device summary. Encoder fps measures elapsed time from the first to the last encoded frame. It cannot tell how many distinct pictures a particular screen or remote receiver displayed.

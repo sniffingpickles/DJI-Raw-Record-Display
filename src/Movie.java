@@ -5,33 +5,23 @@ import static dev.oa4.loop.Wire.*;
 import java.io.*;
 import java.net.*;
 import java.time.*;
-import java.time.format.DateTimeFormatter;
 import java.util.*;
-import java.util.regex.*;
 
 /** Follows only the new recording. File bodies stay in memory. */
 final class Movie {
-  static final Pattern NAME =
-      Pattern.compile("(DCIM/DJI_\\d{3}/DJI_)(\\d{14})_(\\d{4,5})_([A-Z0-9_]{1,14})");
-  static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("yyyyMMddHHmmss", Locale.US);
+  final LoopFiles files;
+  boolean missedFirst, hasDate, triedHint;
+  Integer dateHint;
+  int lastHttp, rejectedRanges;
+  String lookup = "Looking for first clip";
+  boolean recovered;
   final Session s;
   final Slices slices;
   final ClipIndex index = new ClipIndex();
   final byte[] buf = new byte[65536];
-  final Set<String> used = new HashSet<>();
-  String prefix, path, firstPath;
-  int next, initial, segment, candidate, misses, requests, retries;
-  long firstTime,
-      base,
-      offset,
-      total,
-      progress,
-      bytes,
-      uiAt,
-      lastBytes,
-      firstData,
-      lastFrame,
-      firstStamp;
+  String path, firstPath;
+  int segment, candidate, misses, requests, retries;
+  long firstTime, offset, total, progress, bytes, uiAt, lastBytes, firstData, lastFrame;
   volatile int received, clip, skips;
   volatile double mbps, inputFps;
   volatile long lag;
@@ -51,43 +41,58 @@ final class Movie {
                 s.step("Buffering video", "Filling the startup buffer before the first picture.");
               }
             });
-    for (String entry : s.control.names) {
-      Matcher m = NAME.matcher(entry);
-      if (!m.matches()) continue;
-      int i = Integer.parseInt(m.group(3));
-      if (i >= next) {
-        prefix = m.group(1);
-        next = i + 1;
-      }
-      used.add(entry);
-    }
-    initial = next;
-    require(prefix != null && initial < 10000, "Use DJI’s default file numbering.");
-  }
-
-  String name(long at, int number, String ending) {
-    return prefix
-        + CLOCK.format(Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()))
-        + String.format(Locale.US, "_%04d_", number)
-        + ending;
+    files = new LoopFiles(s.control.names, ZoneId.systemDefault());
   }
 
   List<String> candidates() {
-    if (segment > 0) {
-      // Observed AC203 loop naming keeps timestamp and DCF index across all segments.
-      return Collections.singletonList(
-          name(base, initial, String.format(Locale.US, "D_%03d", segment + 1)));
-    }
-    LinkedHashSet<String> keys = new LinkedHashSet<>();
-    for (int distance = 0; distance <= 13; distance++) {
-      for (int sign : new int[] {1, -1}) {
-        int off = distance * sign;
-        keys.add(name(s.shutter + (s.delta + off) * 1000L, initial, "D_001"));
-        if (distance <= 3) keys.add(name(s.shutter + off * 1000L, initial, "D_001"));
+    if (segment > 0) return Collections.singletonList(LoopFiles.segment(firstPath, segment + 1));
+    return files.liveCandidates(s.shutter, s.delta, s.options.learn, dateHint);
+  }
+
+  String transportHint() {
+    if (rejectedRanges > 0) return "Camera did not serve a usable MP4 range.";
+    if (lastHttp == 0) return "Camera file server did not reply. Check Wi-Fi.";
+    return "Camera could not serve the active MP4. Check Wi-Fi and retry.";
+  }
+
+  String recoverAfterStop() {
+    lookup = "No new file in index";
+    String fallback = "No new loop name. Sync the camera clock in Mimo, close Mimo and retry.";
+    if (s.lost || s.control.closed || s.control.state != 0 || now() - s.control.statusAt > 3000)
+      return "Camera stopped. Reconnect to check its clock and recent files.";
+    try {
+      for (int n = 0; n < 3; n++) {
+        if (s.lost || s.control.state != 0) break;
+        LoopFiles.Result match = files.recover(s.control.recent(true), s.shutter, s.delta);
+        switch (match.finding) {
+          case MISSING:
+            continue;
+          case AMBIGUOUS:
+            lookup = "Multiple new names";
+            return "Several new files appeared. No offset saved. Check camera time.";
+          case NUMBER_CHANGED:
+            lookup = "Counter or directory changed";
+            return "Camera used a different folder or number. Reconnect to refresh the index.";
+          case BAD_TIME:
+            lookup = "Invalid timestamp or more than a day apart";
+            return "Check the camera date and time. Sync with Mimo and reset the offset.";
+          case IN_RANGE:
+            lookup = "Predicted name confirmed after stop";
+            return transportHint();
+          case OUT_OF_RANGE:
+            lookup = "New name outside search window";
+            int learned = match.seconds;
+            if (!s.options.learn)
+              return "Clock differs. Set Clock offset to " + learned + " s in Settings.";
+            s.app.calibrated(learned);
+            recovered = true;
+            return "Clock offset saved (" + learned + " s). Reconnect and tap Start display.";
+        }
       }
+    } catch (Exception e) {
+      lookup = "Index unavailable after stop";
     }
-    keys.removeAll(used);
-    return new ArrayList<>(keys);
+    return lastHttp == 0 || rejectedRanges > 0 ? transportHint() : fallback;
   }
 
   int pull(String key, int amount) throws Exception {
@@ -103,10 +108,27 @@ final class Movie {
     boolean complete = false;
     requests++;
     try {
+      long sent = System.currentTimeMillis();
       int rc = c.getResponseCode();
+      lastHttp = rc;
+      if (segment == 0 && path == null && s.options.learn && dateHint == null) {
+        long at = System.currentTimeMillis();
+        long date = c.getHeaderFieldDate("Date", 0);
+        hasDate |= date > 0;
+        dateHint = LoopFiles.httpOffset(date, sent, at);
+      }
       String range = c.getHeaderField("Content-Range");
-      if (rc != 206 || range == null || !range.startsWith("bytes " + offset + "-")) return 0;
-      long size = Long.parseLong(range.substring(range.lastIndexOf('/') + 1));
+      if (rc != 206 || range == null || !range.startsWith("bytes " + offset + "-")) {
+        if (rc == 200 || rc == 206) rejectedRanges++;
+        return 0;
+      }
+      long size;
+      try {
+        size = Long.parseLong(range.substring(range.lastIndexOf('/') + 1));
+      } catch (NumberFormatException e) {
+        rejectedRanges++;
+        return 0;
+      }
       if (size <= offset) return 0;
       total = size;
       try (InputStream in = c.getInputStream()) {
@@ -116,36 +138,30 @@ final class Movie {
           require(
               buf[4] == 'f' && buf[5] == 't' && buf[6] == 'y' && buf[7] == 'p',
               "Camera returned an unsupported file.");
-          Matcher m = NAME.matcher(key);
-          require(m.matches(), "Unexpected file pattern.");
-          long stamp =
-              LocalDateTime.parse(m.group(2), CLOCK)
-                  .atZone(ZoneId.systemDefault())
-                  .toInstant()
-                  .toEpochMilli();
           if (segment == 0) {
-            base = stamp;
-            if (s.options.learn) s.app.calibrated((int) Math.round((stamp - s.shutter) / 1000.0));
+            firstPath = key;
+            Integer learned = files.offset(key, s.shutter);
+            lookup =
+                triedHint && learned != null && Math.abs(dateHint - learned) <= 3
+                    ? "Opened active file near camera HTTP time"
+                    : "Opened active file";
+            if (s.options.learn && learned != null) s.app.calibrated(learned);
           }
-          next = Integer.parseInt(m.group(3));
           path = key;
-          used.add(key);
           clip = segment + 1;
-          firstStamp = stamp;
-          if (clip == 1) firstPath = key;
           s.log(
               "clip="
                   + clip
-                  + " suffix="
-                  + m.group(4)
-                  + " file_step="
-                  + (next - initial)
-                  + " clock_delta="
-                  + Math.round((stamp - s.shutter) / 1000.0)
                   + " requests="
                   + requests
-                  + " freeMB="
-                  + s.control.free);
+                  + " date="
+                  + hasDate
+                  + " hint="
+                  + triedHint
+                  + " index="
+                  + (s.control.recordingHandle >= 0)
+                  + " profile="
+                  + s.control.recordingFormat);
           if (firstData == 0) firstData = uiAt = now();
           offset = got = 8;
           bytes += 8;
@@ -173,7 +189,7 @@ final class Movie {
   }
 
   void checkRetention() {
-    if (firstPath == null || !used.contains(firstPath) || path.equals(firstPath)) return;
+    if (firstPath == null || firstPath.equals(path)) return;
     HttpURLConnection conn = null;
     try {
       URL u = new URL("http://" + Link.HOST + "/v2?storage=0&path=" + firstPath + ".MP4");
@@ -233,16 +249,33 @@ final class Movie {
   void follow() throws Exception {
     progress = now();
     List<String> keys = candidates();
+    require(!keys.isEmpty(), "No new DJI filename candidate.");
+    boolean delayed = false;
+    // Optional firmware metadata, never used to construct an unverified filename.
+    try {
+      s.control.command(1, 0x292, new byte[] {0});
+    } catch (IOException ignored) {
+    }
     while (true) {
       s.checkLive();
       long t = now();
       if (path != null && offset > 8000000 && slices.count == 0)
         throw new Problem("Unsupported video profile. Select HEVC 10-bit at 1080p60.");
-      if (t - progress > 23000)
+      if (segment == 0 && path == null && !delayed && t - progress > 10500) {
+        delayed = true;
+        s.step(
+            "Checking first clip",
+            "If the file stays hidden, the app will stop and check the camera clock.");
+      }
+      if (t - progress > 23000) {
+        missedFirst = path == null && segment == 0;
         throw new Problem(
-            path == null
-                ? "Loop file missing. Check the clock offset in Settings and use default DJI names."
-                : "Video stopped arriving. Move closer and reconnect.");
+            missedFirst
+                ? "Could not find the first loop clip."
+                : path == null
+                    ? "Next loop clip unavailable. Check the camera and Wi-Fi."
+                    : "Video stopped arriving. Move closer and reconnect.");
+      }
       if (path != null
           && slices.count > 3150
           && offset >= total
@@ -259,7 +292,6 @@ final class Movie {
                 + offset);
         index.reset();
         segment++;
-        next++;
         path = null;
         offset = total = 0;
         slices.restart(false);
@@ -286,6 +318,12 @@ final class Movie {
       }
       if (n == 0) {
         misses++;
+        if (path == null && segment == 0 && dateHint != null && !triedHint) {
+          triedHint = true;
+          keys = candidates();
+          candidate = 0;
+          s.log("checking camera HTTP time");
+        }
         if (path == null && candidate % Math.max(35, keys.size()) == 0)
           s.log("waiting clip=" + (segment + 1) + " tries=" + candidate);
         s.pause(path == null && segment == 0 ? 28 : 65);

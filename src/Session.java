@@ -270,6 +270,21 @@ final class Session implements Runnable {
         log("idle_confirmed=" + stopped);
         active = false;
         if (!stopped) issue = "Stop unconfirmed. Press Stop on the camera now.";
+        else if (movie != null && movie.missedFirst) {
+          step("Checking camera clock", "Comparing recent file names after the camera stopped.");
+          issue = movie.recoverAfterStop();
+          log(
+              "discovery "
+                  + movie.lookup
+                  + " http="
+                  + movie.lastHttp
+                  + " date="
+                  + movie.hasDate
+                  + " index="
+                  + (control.recordingHandle >= 0)
+                  + " profile="
+                  + control.recordingFormat);
+        }
       }
       if (pipeline != null) pipeline.close();
       if (control != null) control.close();

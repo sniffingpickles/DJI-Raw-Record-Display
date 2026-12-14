@@ -197,9 +197,7 @@ final class SettingsPanel extends Dialog {
         "Camera time minus phone time. Use 0 if synced, or −30 if the camera is 30 seconds"
             + " behind.");
     learn = toggle(clock, "Learn clock offset", o.learn);
-    hint(
-        clock,
-        "Updates after finding the first clip. Start within 13 seconds of the correct offset.");
+    hint(clock, "Uses camera time to find the first clip. A missed clip may need one retry.");
     Button reset = button("Restore defaults", INK, LINE);
     clock.addView(reset, params(MATCH_PARENT, d(48), 18));
     reset.setOnClickListener(

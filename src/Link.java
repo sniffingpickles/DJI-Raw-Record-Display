@@ -7,14 +7,10 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.regex.*;
 
 /** Paired camera only. Control/metadata on UDP 9004, with no monitor-video registration. */
 final class Link implements AutoCloseable {
   static final String HOST = "192.168.2.1";
-  static final Pattern PATH =
-      Pattern.compile(
-          "DCIM/DJI_\\d{3}/DJI_\\d{14}_\\d{4,5}_[A-Z0-9_]{1,14}(?=\\.MP4|\\x00|[^A-Za-z0-9_]|$)");
   final DatagramSocket sock;
   final Session s;
   volatile int state = -1, mode = -1, elapsed, free, format = -1;
@@ -25,6 +21,8 @@ final class Link implements AutoCloseable {
   private long lastAck, beat;
   private volatile int page;
   volatile int loopRead = -1;
+  volatile int recordingFormat = -1;
+  volatile long recordingHandle = -1;
   private final Map<Integer, byte[]> chunks = new ConcurrentHashMap<>();
   final Set<String> names = new LinkedHashSet<>();
   static final byte[] HEART = hex("1700462373415050000000000002");
@@ -79,6 +77,15 @@ final class Link implements AutoCloseable {
       elapsed = le(b, 29);
       free = (int) word(b, 9);
       statusAt = now();
+    } else if (f.cmd == 0x292
+        && f.from == 1
+        && f.to == 2
+        && f.flag == 0xc0
+        && b.length >= 13
+        && b[0] == 0) {
+      // Recording info contains a packed media handle. It is not a filename or a timestamp.
+      recordingHandle = ((long) le(b, 1) << 16) | le(b, 3);
+      recordingFormat = (u(b[9]) << 8) | u(b[10]);
     } else if (f.cmd == 0x99) {
       byte[] v = f.topic("cam_video_param_v2");
       if (v != null && v.length >= 2) {
@@ -138,7 +145,10 @@ final class Link implements AutoCloseable {
     s.log("loop wifi_s=" + loopRead);
     if (loopRead >= 0) s.loop = loopRead;
     require(s.loop == 300, "Check Video → Loop Duration → 5 min and reconnect.");
-    readList();
+    for (int attempt = 0; attempt < 3 && names.isEmpty(); attempt++) names.addAll(recent(false));
+    require(
+        !names.isEmpty(),
+        "Keep a numbered DJI video on the card. Default file names are required.");
   }
 
   void checkIdle() throws Exception {
@@ -149,32 +159,29 @@ final class Link implements AutoCloseable {
     require(free > 1750, "Free at least 2 GB on the microSD card, then reconnect.");
   }
 
-  void readList() throws Exception {
-    for (int attempt = 0; attempt < 3 && names.isEmpty(); attempt++) {
-      chunks.clear();
-      page++;
-      byte[] query =
-          hex(
-              "4a002a10010000000000010000002d000d0100ffffffffffffffff000100000000000000000000000000");
-      query[4] = (byte) page;
-      query[14] = 2;
-      command(1, 0x26, query);
-      s.pause(700);
-      if (chunks.isEmpty()) continue;
-      byte[] ack = hex("4a040e1000000000000000000000");
-      put(ack, 4, page);
-      put(ack, 10, chunks.size());
-      command(1, 0x26, ack);
-      StringBuilder manifest = new StringBuilder();
-      for (int i = 0; chunks.containsKey(i); i++)
-        manifest.append(new String(chunks.get(i), StandardCharsets.ISO_8859_1));
-      Matcher paths = PATH.matcher(manifest);
-      while (paths.find()) names.add(paths.group());
-      s.log("directory names=" + names.size() + " bytes=" + manifest.length());
-    }
-    require(
-        !names.isEmpty(),
-        "Keep a numbered DJI video on the card. Default file names are required.");
+  Set<String> recent(boolean afterStop) throws Exception {
+    Set<String> snapshot = new LinkedHashSet<>();
+    page++;
+    chunks.clear();
+    byte[] query =
+        hex("4a002a10010000000000010000002d000d0100ffffffffffffffff000100000000000000000000000000");
+    query[4] = (byte) page;
+    query[14] = 2;
+    command(1, 0x26, query);
+    // Session.closed is true during cleanup. Only read metadata once stop is confirmed.
+    if (afterStop) Thread.sleep(700);
+    else s.pause(700);
+    if (chunks.isEmpty()) return snapshot;
+    byte[] ack = hex("4a040e1000000000000000000000");
+    put(ack, 4, page);
+    put(ack, 10, chunks.size());
+    command(1, 0x26, ack);
+    StringBuilder manifest = new StringBuilder();
+    for (int i = 0; chunks.containsKey(i); i++)
+      manifest.append(new String(chunks.get(i), StandardCharsets.ISO_8859_1));
+    snapshot.addAll(LoopFiles.paths(manifest));
+    s.log("directory names=" + snapshot.size() + " bytes=" + manifest.length());
+    return snapshot;
   }
 
   void pump() {

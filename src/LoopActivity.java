@@ -36,6 +36,7 @@ public final class LoopActivity extends Activity implements TextureView.SurfaceT
   volatile Surface output;
   volatile Session current;
   String note, summary;
+  boolean recovered;
   Options options;
   SettingsPanel panel;
 
@@ -216,6 +217,7 @@ public final class LoopActivity extends Activity implements TextureView.SurfaceT
         return;
       }
       note = summary = null;
+      recovered = false;
       getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
       current = new Session(this, options);
       current.worker.start();
@@ -279,6 +281,7 @@ public final class LoopActivity extends Activity implements TextureView.SurfaceT
             summary = "Stopped before the first picture. See Settings → Last test.";
           }
           note = issue;
+          recovered = s.movie != null && s.movie.recovered;
           current = null;
           update();
           root.postDelayed(
@@ -568,10 +571,12 @@ public final class LoopActivity extends Activity implements TextureView.SurfaceT
       String title =
           s == null
               ? (note != null
-                  ? "Check connection"
+                  ? (recovered ? "Ready to retry" : "Check connection")
                   : summary == null ? "Osmo Action 4" : "Display stopped")
               : closing
-                  ? (starting ? "Stopping display" : "Disconnecting")
+                  ? ("Checking camera clock".equals(s.phase)
+                      ? s.phase
+                      : (starting ? "Stopping display" : "Disconnecting"))
                   : starting && s.ready ? "Starting display" : s.phase;
       String message =
           s == null
@@ -581,9 +586,11 @@ public final class LoopActivity extends Activity implements TextureView.SurfaceT
                       ? summary
                       : "Set Video to 1080p60 HEVC 10-bit. Close DJI Mimo and wake one camera.")
               : closing
-                  ? (starting
-                      ? "Finishing the clip. Keep the app open."
-                      : "Closing the camera connection.")
+                  ? "Checking camera clock".equals(s.phase)
+                      ? s.detail
+                      : (starting
+                          ? "Finishing the clip. Keep the app open."
+                          : "Closing the camera connection.")
                   : starting && s.ready ? "Preparing the video pipeline." : s.detail;
       String headline =
           waiting
@@ -603,7 +610,7 @@ public final class LoopActivity extends Activity implements TextureView.SurfaceT
           rec
               ? "Stop display ends the camera recording. The latest loop stays on the card."
               : "Start display saves video and any enabled audio to microSD. The display is"
-                    + " silent.";
+                  + " silent.";
       String fps = pipe != null && pipe.fps > 0 ? String.format(Locale.US, "%.1f", pipe.fps) : "—";
       String mbps =
           movie != null && movie.mbps > 0 ? String.format(Locale.US, "%.1f", movie.mbps) : "—";
@@ -656,7 +663,7 @@ public final class LoopActivity extends Activity implements TextureView.SurfaceT
               tx,
               t,
               space < 310 ? 18 : 21,
-              note == null ? INK : RED,
+              note == null ? INK : recovered ? GREEN : RED,
               bold,
               Paint.Align.LEFT);
           wrap(c, message, tx, t + 24, space, 14, SUB);
@@ -689,7 +696,15 @@ public final class LoopActivity extends Activity implements TextureView.SurfaceT
         right(c, "1080p60", x + v - 26, y + z - 21, 12, INK);
       }
       float base = y + z + 34;
-      text(c, title, 20, base, 22, note == null ? INK : RED, bold, Paint.Align.LEFT);
+      text(
+          c,
+          title,
+          20,
+          base,
+          22,
+          note == null ? INK : recovered ? GREEN : RED,
+          bold,
+          Paint.Align.LEFT);
       wrap(c, message, 20, base + 24, width - 40, 14, SUB);
       float top = base + 77;
       v = width - 40;

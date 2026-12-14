@@ -45,13 +45,36 @@ final class TestReport {
         .append(s.options.learn ? "on" : "off")
         .append("\nUSB monitor  ")
         .append(s.options.usb ? "enabled" : "off");
-    if (m != null)
+    if (m != null) {
+      b.append("\nFile lookup  ")
+          .append(m.lookup)
+          .append("\nCamera HTTP clock  ")
+          .append(
+              !s.options.learn
+                  ? "off"
+                  : m.triedHint
+                      ? "tried"
+                      : m.dateHint != null
+                          ? "available"
+                          : m.hasDate ? "out of range" : "unavailable")
+          .append("\nFile requests  ")
+          .append(m.requests)
+          .append("   HTTP  ")
+          .append(m.lastHttp == 0 ? "no reply" : Integer.toString(m.lastHttp))
+          .append("\nUnusable ranges  ")
+          .append(m.rejectedRanges)
+          .append("\nRecording info  ")
+          .append(
+              s.control.recordingHandle < 0
+                  ? "unavailable"
+                  : s.control.recordingFormat == 0x0a06 ? "1080p60" : "other profile");
       b.append("\nClips  ")
           .append(m.clip)
           .append("   Input frames  ")
           .append(m.received)
           .append("\nRead retries  ")
           .append(m.retries);
+    }
     if (p != null) {
       if (p.firstShown > 0)
         b.append("\nFirst picture  ").append(duration(p.firstShown - s.startAt));
